@@ -1,0 +1,54 @@
+# Forces every service to linux/arm64. On Docker Desktop (x86) this runs the Pi's
+# exact images under QEMU emulation: a rehearsal of the Raspberry Pi deployment.
+# Slow (often 5-20x) but architecture-faithful. Never use it on a real Pi or VPS.
+
+services:
+  backend: { platform: linux/arm64 }
+  backend-migrate: { platform: linux/arm64 }
+  backend-seed: { platform: linux/arm64 }
+  backup: { platform: linux/arm64 }
+  cadvisor: { platform: linux/arm64 }
+  chat-api:
+    platform: linux/arm64
+    # Emulation only: the healthcheck starts a fresh Python interpreter, which takes
+    # several seconds under QEMU (well under one second natively on a Pi).
+    healthcheck:
+      timeout: 30s
+      interval: 30s
+      start_period: 120s
+  chat-ingest: { platform: linux/arm64 }
+  cloudflared: { platform: linux/arm64 }
+  companion: { platform: linux/arm64 }
+  frontend: { platform: linux/arm64 }
+  grafana: { platform: linux/arm64 }
+  mailpit: { platform: linux/arm64 }
+  node-exporter: { platform: linux/arm64 }
+  postgres: { platform: linux/arm64 }
+  postgres-exporter: { platform: linux/arm64 }
+  prometheus: { platform: linux/arm64 }
+  proxy: { platform: linux/arm64 }
+  redis:
+    platform: linux/arm64
+    # Emulation only: Redis's ARM64 copy-on-write kernel self-test fails under QEMU
+    # (a false positive of the emulator, not of a real kernel) and Redis exits.
+    # A real Pi with a current kernel passes the test. NEVER copy this flag into
+    # compose.pi.yml or any file used on real hardware.
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - ""
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+      - --ignore-warnings
+      - ARM64-COW-BUG
+  redis-exporter: { platform: linux/arm64 }
+  vectors: { platform: linux/arm64 }
+  watch: { platform: linux/arm64 }

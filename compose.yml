@@ -1,0 +1,414 @@
+# StudentHub: one container per runtime role, all built from the sibling repos.
+#
+#   docker compose up -d --build                          # whole stack
+#   docker compose --profile seed run --rm backend-seed   # demo data, once, on an empty DB
+#   docker compose exec backup sh /backup/backup.sh       # manual backup
+#
+# Build metadata for the admin System page (optional; "unknown" otherwise):
+#   GIT_SHA=$(git -C ../backend-v2 rev-parse --short HEAD) \
+#   BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ) docker compose up -d --build
+#
+# Host endpoints (only these are published):
+#   http://localhost:8080        app (proxy: frontend, /api, /socket.io, /assistant)
+#   http://127.0.0.1:8025        Mailpit (captured emails)
+#   http://127.0.0.1:3001        Grafana
+#   http://127.0.0.1:9090        Prometheus
+#
+# Secrets: JWT_SECRET, SESSION_KEY and LLM_* come from the apps' own .env files
+# (../backend-v2/.env, ../chatbot-services/.env). Infra passwords come from .env
+# next to this file (scripts/gen-env.sh). Values set under `environment:` below
+# override the apps' .env files: those are written for running on the host.
+
+name: studenthub
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+x-backend: &backend
+  build:
+    context: ../backend-v2
+    args:
+      GIT_SHA: ${GIT_SHA:-unknown}
+      BUILD_TIME: ${BUILD_TIME:-}
+  image: studenthub-backend:${IMAGE_TAG:-local}
+  env_file: ../backend-v2/.env
+  environment: &backend-env
+    NODE_ENV: production
+    PORT: "3000"
+    DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?schema=public
+    REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    CORS_ORIGIN: ${PUBLIC_ORIGIN}
+    APP_URL: ${PUBLIC_ORIGIN}
+    UPLOAD_DIR: /app/upload
+    STORAGE_DRIVER: ${STORAGE_DRIVER:-local}
+    # Mail switch (see ../.md/mail-configuration.md). Unset or empty SMTP_URL in
+    # ./.env = Mailpit: every email is captured locally and nothing is delivered.
+    # Set it to a real provider's URL to deliver verify and reset emails for real.
+    SMTP_URL: ${SMTP_URL:-smtp://mailpit:1025}
+    MAIL_FROM: ${MAIL_FROM:-StudentHub <no-reply@studenthub.local>}
+    TRUST_PROXY: loopback, uniquelocal
+    IMAGE_TAG: ${IMAGE_TAG:-local}
+  <<: *logging
+
+x-chatbot: &chatbot
+  build:
+    context: ../chatbot-services
+  image: studenthub-chatbot:${IMAGE_TAG:-local}
+  env_file: ../chatbot-services/.env
+  environment:
+    API_BASE_URL: http://backend:3000
+    REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+    VECTOR_URL: postgresql://chatbot:${VECTOR_PASSWORD}@vectors:5432/chatbot_vectors
+    CORS_ORIGIN: ${PUBLIC_ORIGIN}
+  <<: *logging
+
+services:
+  # ---------------------------------------------------------------- edge
+  proxy:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+    ports:
+      - "${PROXY_PORT:-8080}:80"
+    networks: [edge, app]
+    depends_on:
+      frontend: { condition: service_healthy }
+      backend: { condition: service_healthy }
+      chat-api: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+    <<: *logging
+
+  # ---------------------------------------------------------------- frontend
+  frontend:
+    build:
+      context: ../frontend-v3
+      args:
+        VITE_API_URL: /api
+        VITE_SOCKET_URL: /
+        VITE_CHAT_URL: /assistant
+        # Must equal VAPID_PUBLIC_KEY in ../backend-v2/.env (set it in ./.env).
+        VITE_VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
+    image: studenthub-frontend:${IMAGE_TAG:-local}
+    networks: [app]
+    restart: unless-stopped
+    <<: *logging
+
+  # ---------------------------------------------------------------- backend
+  backend-migrate:
+    <<: *backend
+    entrypoint: ["npx", "prisma", "migrate", "deploy"]
+    networks: [data]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  backend:
+    <<: *backend
+    entrypoint: ["node", "dist/main"]
+    environment:
+      <<: *backend-env
+      # Trust the Mailpit test certificate for SMTP STARTTLS. It is added to the
+      # system CAs, not instead of them, so a real provider still verifies.
+      NODE_EXTRA_CA_CERTS: /certs/mailpit.crt
+      # Admin System page. Metrics listen on their own port, which nginx never
+      # proxies; Prometheus scrapes it over the app network.
+      METRICS_PORT: "9464"
+      PROMETHEUS_URL: http://prometheus:9090
+      CHATBOT_READY_URL: http://chat-api:4000/readyz
+      COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME:-studenthub}
+      BACKUP_STATUS_DIR: /backup-status
+      # Two missed 6-hourly runs plus a margin.
+      BACKUP_MAX_AGE_HOURS: "13"
+    volumes:
+      - uploads:/app/upload
+      - ./mailpit/certs/mailpit.crt:/certs/mailpit.crt:ro
+      # Status files only, never the dumps.
+      - backup-status:/backup-status:ro
+    networks: [app, data, egress]
+    depends_on:
+      backend-migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      mailpit: { condition: service_started }
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Demo data. prisma/seed.ts needs ts-node (a devDependency the runtime image
+  # prunes) and refuses NODE_ENV=production, so it gets its own dev image and
+  # runs in development mode. Never run against a database you care about.
+  backend-seed:
+    build:
+      context: ../backend-v2
+      dockerfile_inline: |
+        FROM node:22-bookworm-slim
+        RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates \
+            && rm -rf /var/lib/apt/lists/*
+        WORKDIR /app
+        COPY package.json package-lock.json ./
+        COPY prisma ./prisma
+        RUN npm ci
+        COPY tsconfig.json tsconfig.build.json nest-cli.json ./
+        COPY src ./src
+        RUN npx prisma generate && mkdir -p /app/upload && chown -R node:node /app
+        USER node
+        CMD ["npx", "ts-node", "--transpile-only", "prisma/seed.ts"]
+    image: studenthub-backend-seed:${IMAGE_TAG:-local}
+    env_file: ../backend-v2/.env
+    environment:
+      <<: *backend-env
+      NODE_ENV: development
+    volumes:
+      - uploads:/app/upload
+    networks: [data]
+    depends_on:
+      backend-migrate: { condition: service_completed_successfully }
+    profiles: ["seed"]
+    restart: "no"
+    <<: *logging
+
+  # ---------------------------------------------------------------- chatbot
+  chat-api:
+    <<: *chatbot
+    command: ["uvicorn", "app.main:app_factory", "--factory", "--host", "0.0.0.0", "--port", "4000"]
+    networks: [app, data, egress]
+    depends_on:
+      backend: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      vectors: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:4000/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # Digest scheduler. Exactly one replica: a second would send digests twice.
+  companion:
+    <<: *chatbot
+    command: ["python", "-m", "app.companion.main", "--interval", "${COMPANION_INTERVAL_SECONDS:-3600}"]
+    networks: [app, data]
+    depends_on:
+      chat-api: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Optional: off unless the profile is on AND WATCH_MAX_CONNECTIONS > 0.
+  watch:
+    <<: *chatbot
+    command: ["python", "-m", "app.watch.main"]
+    networks: [app, data]
+    depends_on:
+      chat-api: { condition: service_healthy }
+    profiles: ["watch"]
+    restart: unless-stopped
+
+  # Optional one-shot index build; refuses in RETRIEVAL_MODE=keyword.
+  chat-ingest:
+    <<: *chatbot
+    command: ["python", "-m", "app.ingest.cli", "run"]
+    networks: [app, data, egress]
+    depends_on:
+      chat-api: { condition: service_healthy }
+    profiles: ["ingest"]
+    restart: "no"
+
+  # ---------------------------------------------------------------- data
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    <<: *logging
+
+  vectors:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: chatbot_vectors
+      POSTGRES_USER: chatbot
+      POSTGRES_PASSWORD: ${VECTOR_PASSWORD}
+    volumes:
+      - vectors-data:/var/lib/postgresql/data
+      # Applied once, on the first boot of an empty volume.
+      - ../chatbot-services/migrations:/docker-entrypoint-initdb.d:ro
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U chatbot -d chatbot_vectors"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    <<: *logging
+
+  # Durable: holds BullMQ jobs and encrypted companion/watch opt-ins.
+  # DB 0 = backend, DB 1 = chatbot.
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --save
+      - ""
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis-data:/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    restart: unless-stopped
+    <<: *logging
+
+  # ---------------------------------------------------------------- mail
+  # Fake SMTP: every email the backend sends lands here, nothing leaves the host.
+  mailpit:
+    image: axllent/mailpit:latest
+    # STARTTLS with a test certificate (scripts/gen-mail-cert.sh): the backend's
+    # mailer requires STARTTLS for any non-loopback relay.
+    environment:
+      MP_SMTP_TLS_CERT: /certs/mailpit.crt
+      MP_SMTP_TLS_KEY: /certs/mailpit.key
+    volumes:
+      - ./mailpit/certs:/certs:ro
+    ports:
+      - "127.0.0.1:${MAILPIT_PORT:-8025}:8025"
+    networks: [data, edge]
+    restart: unless-stopped
+    <<: *logging
+
+  # ---------------------------------------------------------------- backup
+  backup:
+    image: postgres:16-alpine
+    entrypoint: ["sh", "/backup/entrypoint.sh"]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      VECTOR_PASSWORD: ${VECTOR_PASSWORD}
+      BACKUP_SCHEDULE: ${BACKUP_SCHEDULE:-0 */6 * * *}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
+    volumes:
+      - ./backup:/backup
+      - ${BACKUP_DIR:-./backup/dumps}:/dumps
+      - uploads:/uploads:ro
+      - backup-status:/status
+    networks: [data]
+    depends_on:
+      postgres: { condition: service_healthy }
+      vectors: { condition: service_healthy }
+    restart: unless-stopped
+    <<: *logging
+
+  # ---------------------------------------------------------------- monitoring
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    networks: [edge, app, data]
+    restart: unless-stopped
+    <<: *logging
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3001}:3000"
+    networks: [edge, app]
+    depends_on: [prometheus]
+    restart: unless-stopped
+    <<: *logging
+
+  node-exporter:
+    image: prom/node-exporter:v1.8.2
+    command: ["--path.rootfs=/host"]
+    volumes:
+      # rslave is rejected on Docker Desktop (Windows/macOS); plain ro works everywhere.
+      - /:/host:ro
+    networks: [data]
+    restart: unless-stopped
+    <<: *logging
+
+  cadvisor:
+    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    privileged: true
+    devices: ["/dev/kmsg"]
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks: [data]
+    restart: unless-stopped
+    <<: *logging
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    environment:
+      DATA_SOURCE_NAME: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
+    networks: [data]
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+    <<: *logging
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    networks: [data]
+    depends_on:
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+    <<: *logging
+
+networks:
+  edge: {}                      # published ports live here
+  app: { internal: true }       # service-to-service HTTP
+  data: { internal: true }      # databases, cache, exporters
+  egress: {}                    # outbound internet (LLM API)
+
+volumes:
+  pg-data:
+  vectors-data:
+  redis-data:
+  backup-status:
+  uploads:
+  prom-data:
+  grafana-data:

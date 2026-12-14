@@ -1,0 +1,58 @@
+# Raspberry Pi overlay for compose.yml. Use both files together:
+#
+#   docker compose -f compose.yml -f compose.pi.yml up -d --no-build
+#
+# Or set once in .env:  COMPOSE_FILE=compose.yml:compose.pi.yml
+#
+# What it changes:
+#   - memory caps sized for a 4 GB Pi (needs the memory cgroup; see the guide)
+#   - monitoring moves behind the "monitoring" profile (COMPOSE_PROFILES=monitoring)
+#   - optional Cloudflare Tunnel behind the "tunnel" profile (CLOUDFLARE_TUNNEL_TOKEN)
+#
+# Measured idle memory of the whole stack: ~840 MB, of which chat-api ~290 MB.
+
+services:
+  proxy:          { mem_limit: 64m }
+  frontend:       { mem_limit: 32m }
+  backend-migrate: { mem_limit: 384m }
+  backend:
+    mem_limit: 640m
+    environment:
+      # Keep V8 below the container cap so Node collects garbage instead of being OOM-killed.
+      NODE_OPTIONS: --max-old-space-size=448
+  backend-seed:   { mem_limit: 1g }
+  chat-api:       { mem_limit: 512m }
+  companion:      { mem_limit: 192m }
+  watch:          { mem_limit: 192m }
+  chat-ingest:    { mem_limit: 512m }
+  postgres:       { mem_limit: 512m }
+  vectors:        { mem_limit: 256m }
+  redis:          { mem_limit: 320m }   # maxmemory 256mb + overhead
+  mailpit:        { mem_limit: 64m }
+  backup:         { mem_limit: 256m }
+
+  # Monitoring adds ~190 MB. Off unless COMPOSE_PROFILES includes "monitoring".
+  prometheus:        { profiles: ["monitoring"], mem_limit: 256m }
+  grafana:           { profiles: ["monitoring"], mem_limit: 192m }
+  node-exporter:     { profiles: ["monitoring"], mem_limit: 48m }
+  cadvisor:          { profiles: ["monitoring"], mem_limit: 128m }
+  postgres-exporter: { profiles: ["monitoring"], mem_limit: 48m }
+  redis-exporter:    { profiles: ["monitoring"], mem_limit: 48m }
+
+  # Public HTTPS without opening router ports: Cloudflare Tunnel dials out and
+  # forwards your hostname to the proxy. Off unless COMPOSE_PROFILES includes
+  # "tunnel". In the Cloudflare dashboard, set the hostname's service to http://proxy:80.
+  cloudflared:
+    image: cloudflare/cloudflared:2024.12.2
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks: [edge]
+    depends_on:
+      proxy: { condition: service_healthy }
+    profiles: ["tunnel"]
+    mem_limit: 64m
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
