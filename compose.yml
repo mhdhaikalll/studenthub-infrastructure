@@ -365,7 +365,18 @@ services:
     <<: *logging
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    # Newer releases are only on ghcr.io. v0.49.1 cannot read containers under
+    # Docker's containerd image store (default on new installs): no labels, empty panels.
+    image: ghcr.io/google/cadvisor:v0.61.0
+    # Prometheus memory grows with series count. Keep only Docker containers, only
+    # the two Compose labels the admin System page filters on, and drop per-CPU,
+    # disk and scheduler series nothing reads.
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=30s
+      - --store_container_labels=false
+      - --whitelisted_container_labels=com.docker.compose.project,com.docker.compose.service
+      - --disable_metrics=advtcp,cpu_topology,cpuset,disk,diskIO,hugetlb,memory_numa,percpu,perf_event,process,referenced_memory,resctrl,sched,tcp,udp
     privileged: true
     devices: ["/dev/kmsg"]
     volumes:
