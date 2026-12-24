@@ -1,0 +1,64 @@
+name: validate
+
+# GitHub-hosted runners only: this runs on pull requests (cicd-plan.md section 10).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: studenthub-infrastructure
+    steps:
+      # compose.yml reads ../backend-v2/.env and ../chatbot-services/.env, so the
+      # repo needs a parent folder with empty stand-ins for both.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: studenthub-infrastructure
+      - name: Create placeholder env files
+        run: |
+          mkdir -p ../backend-v2 ../chatbot-services
+          touch ../backend-v2/.env ../chatbot-services/.env
+          cp .env.example .env
+      - run: docker compose -f compose.yml --profile '*' config --quiet
+      - run: docker compose -f compose.yml -f compose.pi.yml --profile '*' config --quiet
+      - run: docker compose -f compose.yml -f compose.pi.yml -f compose.arm64.yml --profile '*' config --quiet
+
+  nginx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # nginx -t resolves upstream names, which only exist on the Compose network.
+      - run: >-
+          docker run --rm
+          --add-host frontend:127.0.0.1
+          --add-host backend:127.0.0.1
+          --add-host chat-api:127.0.0.1
+          -v "$PWD/nginx/conf.d:/etc/nginx/conf.d:ro"
+          nginx:1.27-alpine nginx -t
+
+  shellcheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck scripts/*.sh backup/*.sh
+
+  runner-labels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sh scripts/check-runner-labels.sh
