@@ -8,9 +8,9 @@ Part of StudentHub, which is four repositories:
 
 | Repository | Role |
 | --- | --- |
-| `studenthub-frontend` | Vue 3 PWA |
+| [`studenthub-frontend`](https://github.com/mhdhaikalll/studenthub-frontend) | Vue 3 PWA |
 | [`studenthub-backend`](https://github.com/mhdhaikalll/studenthub-backend) | NestJS API |
-| `studenthub-chatbot` | FastAPI assistant and digest companion |
+| [`studenthub-chatbot`](https://github.com/mhdhaikalll/studenthub-chatbot) | FastAPI assistant and digest companion |
 | **`studenthub-infrastructure`** (this one) | Runs them all |
 
 Clone all four side by side. `compose.yml` builds from the sibling folders and
