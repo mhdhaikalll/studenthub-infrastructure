@@ -328,7 +328,7 @@ services:
 
   # ---------------------------------------------------------------- monitoring
   prometheus:
-    image: prom/prometheus:v2.55.1
+    image: prom/prometheus:v3.17.0
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prom-data:/prometheus
