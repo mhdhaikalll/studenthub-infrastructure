@@ -67,7 +67,7 @@ x-chatbot: &chatbot
 services:
   # ---------------------------------------------------------------- edge
   proxy:
-    image: nginx:1.27-alpine
+    image: nginx:1.31-alpine
     volumes:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
     ports:
@@ -355,7 +355,7 @@ services:
     <<: *logging
 
   node-exporter:
-    image: prom/node-exporter:v1.8.2
+    image: prom/node-exporter:v1.13.1
     command: ["--path.rootfs=/host"]
     volumes:
       # rslave is rejected on Docker Desktop (Windows/macOS); plain ro works everywhere.
@@ -367,7 +367,7 @@ services:
   cadvisor:
     # Newer releases are only on ghcr.io. v0.49.1 cannot read containers under
     # Docker's containerd image store (default on new installs): no labels, empty panels.
-    image: ghcr.io/google/cadvisor:v0.61.0
+    image: ghcr.io/google/cadvisor:v0.61.1
     # Prometheus memory grows with series count. Keep only Docker containers, only
     # the two Compose labels the admin System page filters on, and drop per-CPU,
     # disk and scheduler series nothing reads.
@@ -389,7 +389,7 @@ services:
     <<: *logging
 
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.15.0
+    image: prometheuscommunity/postgres-exporter:v0.21.1
     environment:
       DATA_SOURCE_NAME: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable
     networks: [data]
@@ -399,7 +399,7 @@ services:
     <<: *logging
 
   redis-exporter:
-    image: oliver006/redis_exporter:v1.66.0
+    image: oliver006/redis_exporter:v1.100.0
     environment:
       REDIS_ADDR: redis://redis:6379
       REDIS_PASSWORD: ${REDIS_PASSWORD}
