@@ -43,7 +43,7 @@ services:
   # forwards your hostname to the proxy. Off unless COMPOSE_PROFILES includes
   # "tunnel". In the Cloudflare dashboard, set the hostname's service to http://proxy:80.
   cloudflared:
-    image: cloudflare/cloudflared:2024.12.2
+    image: cloudflare/cloudflared:2026.12.2
     command: ["tunnel", "--no-autoupdate", "run"]
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
