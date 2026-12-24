@@ -220,7 +220,7 @@ services:
 
   # ---------------------------------------------------------------- data
   postgres:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -305,7 +305,7 @@ services:
 
   # ---------------------------------------------------------------- backup
   backup:
-    image: postgres:16-alpine
+    image: postgres:19-alpine
     entrypoint: ["sh", "/backup/entrypoint.sh"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
