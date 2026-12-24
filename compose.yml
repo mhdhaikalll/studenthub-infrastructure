@@ -258,7 +258,7 @@ services:
   # Durable: holds BullMQ jobs and encrypted companion/watch opt-ins.
   # DB 0 = backend, DB 1 = chatbot.
   redis:
-    image: redis:7-alpine
+    image: redis:8-alpine
     command:
       - redis-server
       - --requirepass
